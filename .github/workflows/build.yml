@@ -1,0 +1,279 @@
+name: Build Lumen
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle-ID (leer lassen = Wert aus project.yml)"
+        required: false
+        default: ""
+      signed:
+        description: "Zusätzlich signierte IPAs bauen (benötigt Secrets, siehe README)"
+        type: boolean
+        default: false
+      export_method:
+        description: "Export-Methode für signierte IPAs"
+        type: choice
+        options: [development, ad-hoc]
+        default: development
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1) Schneller Kompilier-Test im Simulator (ohne Signierung).
+  #    Läuft bei jedem Push, Pull Request und manuellen Start.
+  # ------------------------------------------------------------------
+  compile-check:
+    name: Compile (${{ matrix.platform }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: iOS,  scheme: Lumen-iOS,  destination: "generic/platform=iOS Simulator" }
+          - { platform: tvOS, scheme: Lumen-tvOS, destination: "generic/platform=tvOS Simulator" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode auswählen (optional)
+        if: ${{ vars.XCODE_VERSION != '' }}
+        run: sudo xcode-select -s "/Applications/Xcode_${{ vars.XCODE_VERSION }}.app"
+
+      - name: XcodeGen installieren
+        run: brew install xcodegen
+
+      - name: Projekt aus project.yml erzeugen
+        run: |
+          xcodegen generate
+          xcodebuild -version
+
+      - name: Bauen
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Lumen.xcodeproj \
+            -scheme "${{ matrix.scheme }}" \
+            -configuration Debug \
+            -destination "${{ matrix.destination }}" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+          | tee build.log
+
+      - name: Fehler anzeigen
+        if: failure()
+        run: |
+          grep -E "error:|BUILD FAILED" build.log | head -n 60 || true
+
+      - name: Build-Log hochladen
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.platform }}
+          path: build.log
+
+  # ------------------------------------------------------------------
+  # 2) Unsignierte IPAs (für AltStore, SideStore, Sideloadly u. ä.,
+  #    die beim Installieren mit deiner Apple-ID signieren).
+  #    Läuft bei manuellem Start und bei Tags wie v1.0.
+  # ------------------------------------------------------------------
+  unsigned-ipa:
+    name: Unsigned IPA (${{ matrix.platform }})
+    needs: compile-check
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    permissions:
+      contents: write   # nur für das Anhängen an ein Release bei Tags
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: iOS,  scheme: Lumen-iOS,  sdk: iphoneos,  destination: "generic/platform=iOS",  products: Release-iphoneos }
+          - { platform: tvOS, scheme: Lumen-tvOS, sdk: appletvos, destination: "generic/platform=tvOS", products: Release-appletvos }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode auswählen (optional)
+        if: ${{ vars.XCODE_VERSION != '' }}
+        run: sudo xcode-select -s "/Applications/Xcode_${{ vars.XCODE_VERSION }}.app"
+
+      - name: XcodeGen installieren
+        run: brew install xcodegen
+
+      - name: Bundle-ID setzen
+        if: ${{ inputs.bundle_id != '' }}
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: sed -i '' "s/de\.meinname\.lumen/${BUNDLE_ID}/g" project.yml
+
+      - name: Projekt aus project.yml erzeugen
+        run: xcodegen generate
+
+      - name: Release-Build ohne Signierung
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Lumen.xcodeproj \
+            -scheme "${{ matrix.scheme }}" \
+            -configuration Release \
+            -sdk "${{ matrix.sdk }}" \
+            -destination "${{ matrix.destination }}" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+          | tee build.log
+
+      - name: IPA packen
+        run: |
+          APP="build/Build/Products/${{ matrix.products }}/Lumen.app"
+          test -d "$APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry "Lumen-${{ matrix.platform }}-unsigned.ipa" Payload
+          ls -lh *.ipa
+
+      - name: IPA hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lumen-${{ matrix.platform }}-unsigned
+          path: Lumen-${{ matrix.platform }}-unsigned.ipa
+          if-no-files-found: error
+
+      - name: An Release anhängen (nur bei Tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Lumen-${{ matrix.platform }}-unsigned.ipa
+
+      - name: Build-Log hochladen
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-unsigned-${{ matrix.platform }}
+          path: build.log
+
+  # ------------------------------------------------------------------
+  # 3) Signierte IPAs (nur bei manuellem Start mit "signed" und
+  #    eingetragenen Secrets; braucht ein Apple-Entwicklerkonto).
+  # ------------------------------------------------------------------
+  signed-ipa:
+    name: Signed IPA (${{ matrix.platform }})
+    needs: compile-check
+    if: github.event_name == 'workflow_dispatch' && inputs.signed
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: iOS,  scheme: Lumen-iOS,  destination: "generic/platform=iOS",  profile_secret: PROVISION_PROFILE_IOS_BASE64 }
+          - { platform: tvOS, scheme: Lumen-tvOS, destination: "generic/platform=tvOS", profile_secret: PROVISION_PROFILE_TVOS_BASE64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode auswählen (optional)
+        if: ${{ vars.XCODE_VERSION != '' }}
+        run: sudo xcode-select -s "/Applications/Xcode_${{ vars.XCODE_VERSION }}.app"
+
+      - name: XcodeGen installieren
+        run: brew install xcodegen
+
+      - name: Bundle-ID setzen
+        if: ${{ inputs.bundle_id != '' }}
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: sed -i '' "s/de\.meinname\.lumen/${BUNDLE_ID}/g" project.yml
+
+      - name: Projekt aus project.yml erzeugen
+        run: xcodegen generate
+
+      - name: Zertifikat und Provisioning-Profil installieren
+        env:
+          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          CERT_PW: ${{ secrets.P12_PASSWORD }}
+          PROFILE_B64: ${{ secrets[matrix.profile_secret] }}
+          KEYCHAIN_PW: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for v in CERT_B64 CERT_PW PROFILE_B64 KEYCHAIN_PW; do
+            [ -n "${!v}" ] || { echo "::error::Secret für $v fehlt (siehe README, Abschnitt Signierte IPAs)"; exit 1; }
+          done
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PW" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
+
+          echo "$PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" "$RUNNER_TEMP/profile.plist")
+          NAME=$(/usr/libexec/PlistBuddy -c "Print Name" "$RUNNER_TEMP/profile.plist")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Archivieren und exportieren
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          METHOD: ${{ inputs.export_method }}
+        run: |
+          set -euo pipefail
+          [ -n "$TEAM_ID" ] || { echo "::error::Secret TEAM_ID fehlt"; exit 1; }
+          if [ "$METHOD" = "ad-hoc" ]; then IDENTITY="Apple Distribution"; else IDENTITY="Apple Development"; fi
+          BUNDLE=$(grep -m1 'PRODUCT_BUNDLE_IDENTIFIER' project.yml | awk '{print $2}')
+
+          xcodebuild archive \
+            -project Lumen.xcodeproj \
+            -scheme "${{ matrix.scheme }}" \
+            -configuration Release \
+            -destination "${{ matrix.destination }}" \
+            -archivePath build/Lumen.xcarchive \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_IDENTITY="$IDENTITY" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+
+          cat > ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>$METHOD</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>stripSwiftSymbols</key><true/>
+            <key>provisioningProfiles</key>
+            <dict><key>$BUNDLE</key><string>$PROFILE_NAME</string></dict>
+          </dict></plist>
+          PLIST
+
+          xcodebuild -exportArchive \
+            -archivePath build/Lumen.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist ExportOptions.plist
+
+          cp build/export/*.ipa "Lumen-${{ matrix.platform }}-signed.ipa"
+
+      - name: Signierte IPA hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lumen-${{ matrix.platform }}-signed
+          path: Lumen-${{ matrix.platform }}-signed.ipa
+          if-no-files-found: error
+
+      - name: Aufräumen
+        if: always()
+        run: |
+          security delete-keychain "${KEYCHAIN_PATH:-$RUNNER_TEMP/build.keychain-db}" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/profile.mobileprovision" "$RUNNER_TEMP/profile.plist"
+          rm -rf "$HOME/Library/MobileDevice/Provisioning Profiles"
